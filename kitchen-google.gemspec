@@ -15,7 +15,7 @@ Gem::Specification.new do |s|
   s.require_paths = ["lib"]
 
   s.add_dependency "google-apis-compute_v1", ">= 0.75"
-  s.add_dependency "test-kitchen", ">= 3.0", "< 5.0"
+  s.add_dependency "test-kitchen", ">= 3.0", "< 6.0"
 
   # Formerly part of the standard library. These are no longer default gems,
   # so they must be declared rather than assumed present.
