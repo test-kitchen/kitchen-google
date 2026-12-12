@@ -388,9 +388,24 @@ image ownership, source disk ID and readiness. A name collision never causes
 an overwrite. A terminal operation or image failure requires inspection and
 a fresh builder for a new attempt. Do not change the destination mid-build.
 
-Resolve an uncertain publication before attempting destroy. The driver
-refuses cleanup while the request is unresolved or the VM or disk identity
-differs. A failed destroy can invalidate Kitchen's verification record.
+The first image ID seen on insert, during polling or on the image itself
+stays pinned even when later responses omit it or the operation expires.
+A different ID blocks publication and cannot authorise cleanup.
+
+If a refused destroy invalidates verification, **retry `kitchen destroy`**
+when the request finishes. Kitchen will still refuse publication. Cleanup
+reads the original operation and image, records any new identity evidence
+locally and never submits or changes an image. It can proceed on a matching
+terminal image (`READY` or `FAILED`) or a failed operation tied to the request
+UUID. It checks the VM and boot disk identities again before deleting the VM.
+
+If access is denied, restore read access and retry destroy. If both the
+operation and image are missing or their identities conflict, retain the
+checkpoints and ask the project operator to reconcile the request UUID with
+the audit logs and resource inventory. Only clean up manually once the
+operator has ruled out an active capture and confirmed the original VM
+and disk IDs. Do not clear Kitchen state to bypass the checks.
+
 If the instance insert was ambiguous and no IDs were saved, inspect the
 resources manually. Avoid concurrent external changes to the VM, disk and
 image. GCE addresses them by name and the checks cannot prevent replacement

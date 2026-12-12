@@ -329,6 +329,22 @@ RSpec.describe Kitchen::Driver::Gce, "#publish" do
       expect(compute).to have_received(:insert_image).once
     end
 
+    it "recovers only by reading a matching image after a lost response and failed destroy" do
+      allow(compute).to receive(:insert_image).and_raise(Timeout::Error)
+      expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /Retry/)
+      expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+      state[:last_error] = "Kitchen::UserError"
+      @request = state[:gce_image_source][:request_id]
+      image.source_disk_id = "999"
+      expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+      expect(compute).not_to have_received(:delete_instance)
+      image.source_disk_id = "456"
+      driver.destroy(state)
+      expect(compute).to have_received(:insert_image).once
+      expect(compute).not_to have_received(:get_global_operation)
+      expect(compute).to have_received(:delete_instance).once
+    end
+
     it "resumes a known operation before accepting a visible image" do
       allow(compute).to receive(:get_global_operation).and_raise(Timeout::Error)
       expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /Retry/)
@@ -373,6 +389,90 @@ RSpec.describe Kitchen::Driver::Gce, "#publish" do
       expect(compute).to have_received(:insert_image).once
     end
 
+    context "when publication was interrupted" do
+      before do
+        operation.target_id = 789
+        allow(compute).to receive(:get_global_operation).and_raise(Timeout::Error)
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /Retry/)
+        allow(compute).to receive(:get_global_operation).and_raise(missing)
+      end
+
+      it "rejects a replacement after the operation expires" do
+        image.id = 777
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /collision/)
+        2.times { expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/) }
+        expect(compute).not_to have_received(:delete_instance)
+      end
+
+      it "refuses a conflicting DONE and keeps the first target ID" do
+        done.target_id = 777
+        allow(compute).to receive(:get_global_operation).and_return(done)
+        image.id = 777
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /target ID/)
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /target ID/)
+        allow(compute).to receive(:get_global_operation).and_raise(missing)
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+        expect(compute).not_to have_received(:delete_instance)
+      end
+
+      it "keeps the target ID if DONE omits it" do
+        done.target_id = nil
+        allow(compute).to receive(:get_global_operation).and_return(done)
+        image.id = 777
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /collision/)
+      end
+
+      it "accepts the original READY image on cleanup after expiry without re-inserting" do
+        state[:last_error] = "Kitchen::UserError"
+        driver_config_hash[:image_publish] = nil
+        driver.destroy(state)
+        expect(compute).to have_received(:insert_image).once
+        expect(compute).to have_received(:delete_instance).once
+      end
+
+      it "requires a matching request ID to release the source on operation failure alone" do
+        failed = ComputeApi.operation(name: "global-op", errors: [{ code: "DENIED", message: "permission missing" }])
+        allow(compute).to receive(:get_global_operation).and_return(failed)
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+        failed.client_operation_id = @request
+        driver.destroy(state)
+        expect(compute).to have_received(:delete_instance).once
+        expect(compute).to have_received(:insert_image).once
+      end
+
+      it "keeps the source for a missing, pending or unrelated image" do
+        allow(compute).to receive(:get_image).and_raise(missing)
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+        allow(compute).to receive(:get_image).and_return(image)
+        image.status = "PENDING"
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+        image.status = "READY"
+        image.labels = { "kitchen-request" => "foreign" }
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+        expect(compute).not_to have_received(:delete_instance)
+        expect(compute).to have_received(:insert_image).once
+      end
+    end
+
+    it "remembers the first target ID from a RUNNING poll when DONE omits it" do
+      running = ComputeApi.operation(name: "global-op", status: "RUNNING")
+      running.target_id = 777
+      done.target_id = nil
+      allow(compute).to receive(:get_global_operation).and_return(running, done)
+      expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /collision/)
+    end
+
+    it "remembers a target first observed by cleanup even after the operation expires" do
+      allow(compute).to receive(:get_global_operation).and_raise(Timeout::Error)
+      expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /Retry/)
+      operation.target_id = 777
+      allow(compute).to receive(:get_global_operation).and_return(operation)
+      expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+      allow(compute).to receive(:get_global_operation).and_raise(missing)
+      expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+      expect(compute).not_to have_received(:delete_instance)
+    end
+
     it "refuses an operation from a different request" do
       done.client_operation_id = "another-request"
       expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /Unexpected global operation/)
@@ -409,6 +509,7 @@ RSpec.describe Kitchen::Driver::Gce, "#publish" do
   end
 
   if Kitchen::Instance.method_defined?(:publish)
+    require "kitchen/cli"
     require "kitchen/provisioner/dummy"
     require "kitchen/verifier/dummy"
 
@@ -447,6 +548,53 @@ RSpec.describe Kitchen::Driver::Gce, "#publish" do
         expect(core.publish).to eq(coordinates)
         expect(compute).to have_received(:insert_image).once
         expect(file.read[:server_name]).to eq("builder")
+      end
+
+      it "recovers through the CLI after a refused destroy invalidates verification" do
+        previous_logger = Kitchen.logger
+        Dir.chdir(@root) do
+          File.write("kitchen.yml", <<~YAML)
+            driver:
+              name: gce
+              project: test-project
+              zone: test-zone-1a
+              image_name: test-image
+              image_publish:
+                project: image-project
+                name: tested-1
+                prepared_linux: true
+            transport: {name: dummy}
+            provisioner: {name: dummy}
+            verifier: {name: dummy}
+            platforms: [{name: ubuntu-22.04}]
+            suites: [{name: default}]
+          YAML
+          allow(Kitchen::Loader::YAML).to receive(:from_environment) do
+            Kitchen::Loader::YAML.new(global_config: "empty.yml")
+          end
+          allow(described_class).to receive(:new).and_wrap_original do |constructor, *args|
+            constructor.call(*args).tap { |d| allow(d).to receive(:connection).and_return(compute) }
+          end
+          cli = ->(action) { Kitchen::CLI.start([action, "default-ubuntu-2204", "--log-level=error"]) }
+          cli.call("verify")
+          server.status = "TERMINATED"
+          allow(compute).to receive(:get_global_operation).and_raise(Timeout::Error)
+          expect { cli.call("publish") }.to raise_error(Kitchen::ActionFailed, /Retry/)
+          allow(compute).to receive(:get_global_operation).and_return(operation)
+          expect { cli.call("destroy") }.to raise_error(Kitchen::ActionFailed, /unresolved/)
+          expect(file.read[:last_error]).to eq("Kitchen::UserError")
+          expect(compute).not_to have_received(:delete_instance)
+
+          done.client_operation_id = @request
+          allow(compute).to receive(:get_global_operation).and_return(done)
+          expect { cli.call("publish") }.to raise_error(Kitchen::ActionFailed, /verify/)
+          cli.call("destroy")
+          expect(file.read).to be_empty
+          expect(compute).to have_received(:insert_image).once
+          expect(compute).to have_received(:delete_instance).with("test-project", "test-zone-1a", "builder").once
+        end
+      ensure
+        Kitchen.logger = previous_logger
       end
 
       it "blocks a failed re-verification" do

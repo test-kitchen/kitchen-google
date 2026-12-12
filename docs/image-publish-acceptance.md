@@ -65,6 +65,12 @@ the request, that the image is private or that a guest will boot.
   checkpoints. Retry publication and confirm reconciliation of the original
   request and operation without a second image. For a missing operation,
   verify the labelled result and source ID before accepting success.
+- On a separate disposable build interrupt polling and request destroy
+  while the operation is still running. Confirm the source survives and
+  Core refuses another publish. Once the original image is ready, retry
+  destroy. Verify that the first observed target ID matches the surviving
+  image and that recovery issued only reads against the image and global
+  operation. Confirm the original VM was removed exactly once.
 - In a cleanup step that runs even after failure, reconcile uncertain
   operations first. In each root run `bundle exec kitchen destroy default-ubuntu-2204`
   only for the recorded source or consumer. Confirm the published image

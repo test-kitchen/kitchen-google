@@ -69,10 +69,54 @@ module Kitchen
         end
 
         def cleanup
-          @journal.cleanup { yield if @source.safe_to_delete? }
+          @journal.synchronise do |record|
+            @record = record
+            reconcile_cleanup! if @journal.outstanding?
+            yield if @source.safe_to_delete?
+          end
         end
 
         private
+
+        # A refused destroy invalidates verification in Core. Inspect only the
+        # original destination via GET. New identity evidence stays local.
+        def reconcile_cleanup!
+          @project = @identity.fetch(:destination).fetch(:image_project)
+          @name = @identity.fetch(:destination).fetch(:image_name)
+          @client = @driver.connection
+          return if terminal_result?
+
+          raise UserError, "GCE image publication is unresolved for #{@project}/#{@name}. " \
+            "Retry kitchen destroy when the original request has finished. Never remove the checkpoints."
+        rescue Google::Apis::Error, Timeout::Error => e
+          raise UserError, "GCE image publication is unresolved for #{@project}/#{@name}: #{e.message}. Retry kitchen destroy."
+        end
+
+        def terminal_result?
+          if @record["operation"] && !@record["completed"]
+            operation = lookup_operation(@record["operation"])
+            if operation
+              checkpoint_operation!(operation)
+              return false unless operation.status == "DONE"
+              return operation.client_operation_id == @request if operation_failed?(operation)
+            end
+          end
+
+          image = find_image
+          return false unless image && matching_image?(image)
+
+          remember_image_id(image)
+          %w{READY FAILED}.include?(image.status)
+        end
+
+        def lookup_operation(name)
+          @client.get_global_operation(@project, name)
+        rescue Google::Apis::ClientError => e
+          # Completed operations expire. Only a matching terminal image suffices.
+          raise unless e.status_code == 404
+
+          nil
+        end
 
         def validate!
           unless @state[:last_action] == "verify" && @state[:last_error].nil? &&
@@ -113,7 +157,6 @@ module Kitchen
 
           raise UserError, "Missing global operation name. Retry kitchen publish." if operation.name.to_s.empty?
 
-          @journal.save("operation" => operation.name)
           check_operation(operation)
         end
 
@@ -142,30 +185,48 @@ module Kitchen
 
         def wait_for_operation
           loop do
-            operation = @client.get_global_operation(@project, @record["operation"])
+            operation = lookup_operation(@record["operation"])
+            return unless operation
+
             check_operation(operation)
             return if @record["completed"]
 
             sleep @driver.refresh_rate
           end
-        rescue Google::Apis::ClientError => e
-          # Completed operations expire. Never resubmit a known operation.
-          raise unless e.status_code == 404 && find_image
         end
 
-        def check_operation(operation)
-          if operation.name != @record["operation"] ||
+        # A RUNNING operation can be the only response with a target ID.
+        # Save the first ID with the operation name before another network call.
+        def checkpoint_operation!(operation)
+          if (@record["operation"] && @record["operation"] != operation.name) ||
               (operation.client_operation_id && operation.client_operation_id != @request)
             raise UserError, "Unexpected global operation for #{@project}/#{@name}"
           end
+
+          target = operation.target_id.to_s if operation.target_id.to_i > 0
+          if target && @record["image_id"] && @record["image_id"] != target
+            raise UserError, "Conflicting target ID for #{@project}/#{@name}. Source retained."
+          end
+          return if @record["operation"] && (!target || @record["image_id"])
+
+          @journal.save("operation" => operation.name, "image_id" => @record["image_id"] || target)
+        end
+
+        def operation_failed?(operation)
+          operation.error || operation.http_error_status_code.to_i >= 400
+        end
+
+        def check_operation(operation)
+          checkpoint_operation!(operation)
           return unless operation.status == "DONE"
 
-          if operation.error || operation.http_error_status_code.to_i >= 400
+          if operation_failed?(operation)
             details = Array(operation.error&.errors).map { |error| "#{error.code} #{error.message}" }
-            fail_publication("Global operation #{operation.name} failed: #{(details << operation.http_error_message).compact.join(", ")}")
+            details << operation.http_error_message
+            fail_publication("Global operation #{operation.name} failed: #{details.compact.join(", ")}", terminal: true)
           end
 
-          @journal.save("completed" => true, "image_id" => operation.target_id&.to_s)
+          @journal.save("completed" => true)
         end
 
         def wait_for_image
@@ -174,10 +235,12 @@ module Kitchen
             if current
               verify_image!(current)
               if current.status == "READY"
-                @journal.save("ready" => true, "image_id" => current.id.to_s)
+                @journal.save("ready" => true)
                 return
               end
-              fail_publication("Image #{@project}/#{@name} is #{current.status}") unless current.status == "PENDING"
+              unless current.status == "PENDING"
+                fail_publication("Image #{@project}/#{@name} is #{current.status}", terminal: current.status == "FAILED")
+              end
             elsif @record["ready"]
               raise UserError, "Previously published image #{@project}/#{@name} is missing"
             end
@@ -185,17 +248,26 @@ module Kitchen
           end
         end
 
+        def matching_image?(image)
+          image_id = @record["image_id"]
+          image.name == @name && image.labels.to_h["kitchen-request"] == @request &&
+            image.id.to_i > 0 && (!image_id || image_id == image.id.to_s) &&
+            image.source_disk == @source.disk_url && image.source_disk_id.to_s == @identity[:disk_id]
+        end
+
         def verify_image!(image)
-          unless image.name == @name && image.labels.to_h["kitchen-request"] == @request &&
-              image.id.to_i > 0 && (!@record["image_id"] || @record["image_id"] == image.id.to_s) &&
-              image.source_disk == @source.disk_url && image.source_disk_id.to_s == @identity[:disk_id]
+          unless matching_image?(image)
             fail_publication("Image collision at #{@project}/#{@name}: image or source identity differs")
           end
+          remember_image_id(image)
+        end
+
+        def remember_image_id(image)
           @journal.save("image_id" => image.id.to_s) unless @record["image_id"]
         end
 
-        def fail_publication(message)
-          @journal.save("failure" => message)
+        def fail_publication(message, terminal: false)
+          @journal.save("failure" => message, "terminal_failure" => terminal)
           raise UserError, message
         end
       end

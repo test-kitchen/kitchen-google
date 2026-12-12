@@ -45,14 +45,8 @@ module Kitchen
           end
         end
 
-        def cleanup
-          synchronise do |record|
-            unless record.empty? || record["submitted"] == false || record["failure"] || record["ready"]
-              raise UserError, "GCE image publication is unresolved. Retry kitchen publish before destroying the source."
-            end
-
-            yield
-          end
+        def outstanding?
+          !@data.empty? && @data["submitted"] != false && !@data["ready"] && !@data["terminal_failure"]
         end
       end
     end
