@@ -19,6 +19,7 @@
 require "google/apis/compute_v1"
 require "kitchen"
 require_relative "gce_version"
+require_relative "gce/image_publish"
 require_relative "gce/windows_password"
 require "securerandom" unless defined?(SecureRandom)
 require "time" unless defined?(Time.iso8601)
@@ -102,6 +103,7 @@ module Kitchen
       default_config :auto_migrate, true
       default_config :image_family, nil
       default_config :image_name, nil
+      default_config :image_publish, nil
       default_config :image_project, nil
       default_config :email, nil
       default_config :use_private_ip, false
@@ -184,12 +186,12 @@ module Kitchen
       #
       # Returns immediately if the state file already records a server, making
       # the action idempotent. If any step fails, the partially-created
-      # instance and any standalone disks created along the way are torn down
-      # before the error is re-raised.
+      # instance and any standalone disks are cleaned up before re-raising.
+      # A builder whose identity cannot be confirmed is left for inspection.
       #
       # @param state [Hash] the Test Kitchen state hash, mutated in place with
       #   `:server_name`, `:hostname`, `:zone` and `:created_disks`, plus
-      #   `:password` for Windows guests
+      #   `:password` for Windows guests or `:gce_image_source` for builders
       # @return [void]
       # @raise [StandardError] if instance creation fails for any reason
       def create(state)
@@ -202,6 +204,7 @@ module Kitchen
         # budgeted against the longest disk name derived from it.
         create_disks_config
 
+        source = ImagePublish.plan_source(self, state, config, instance.platform) if config[:image_publish]
         server_name = generate_server_name
 
         # Pin the zone before anything billable exists. In region mode it is
@@ -209,20 +212,23 @@ module Kitchen
         # where to look for the disks created below.
         state[:zone] = zone
 
+        payload = create_instance_object(server_name)
+
         # Record the name before the request goes out, not after it returns.
         # GCE starts billing as soon as the insert is accepted, and it may
         # accept one whose response never reaches us -- an interrupted or
         # timed-out request can leave an instance running that the state file
         # knows nothing about, holding disks that cleanup then cannot delete.
         # `destroy` copes with a name that never became an instance.
+        source&.start!(payload)
         state[:server_name] = server_name
 
         info("Creating GCE instance <#{server_name}> in project #{project}, zone #{zone}...")
-        operation = connection.insert_instance(project, zone, create_instance_object(server_name))
-
-        wait_for_operation(operation)
-
-        state[:hostname] = ip_address_for(server_instance(server_name))
+        operation = connection.insert_instance(project, zone, payload)
+        completed = wait_for_operation(operation)
+        server = server_instance(server_name)
+        source&.capture!(server, completed)
+        state[:hostname] = ip_address_for(server)
 
         info("Server <#{server_name}> created.")
 
@@ -234,6 +240,9 @@ module Kitchen
         info("GCE instance <#{server_name}> created and ready.")
       rescue => e
         error("Error encountered during server creation: #{e.class}: #{e.message}")
+        # Never delete by name after an ambiguous insert or an ID mismatch.
+        raise if state[:gce_image_source] && !state[:gce_image_source][:disk_id]
+
         begin
           # The instance must go first: its disks cannot be deleted while it
           # still holds them.
@@ -242,6 +251,14 @@ module Kitchen
           delete_created_disks
         end
         raise
+      end
+
+      # Publishes an explicitly prepared, verified and stopped Linux source.
+      #
+      # @param state [Hash] the saved Test Kitchen state
+      # @return [Hash] the image_project and image_name for a subsequent create
+      def publish(state)
+        ImagePublish.new(self, config, state).call
       end
 
       # Destroys the GCE instance recorded in the state file, together with any
@@ -264,11 +281,12 @@ module Kitchen
         @state      = state
         server_name = state[:server_name]
 
-        unless server_name.nil?
+        if state[:gce_image_source]
+          ImagePublish.new(self, config, state).cleanup { delete_server(server_name, state[:zone]) }
+          state.delete(:gce_image_source)
+        elsif server_name
           if server_exist?(server_name)
-            info("Destroying GCE instance <#{server_name}>...")
-            wait_for_operation(connection.delete_instance(project, zone, server_name))
-            info("GCE instance <#{server_name}> destroyed.")
+            delete_server(server_name, zone)
           else
             info("GCE instance <#{server_name}> does not exist - assuming it has been already destroyed.")
           end
@@ -280,6 +298,13 @@ module Kitchen
         state.delete(:hostname)
         state.delete(:zone)
       end
+
+      def delete_server(server_name, source_zone)
+        info("Destroying GCE instance <#{server_name}>...")
+        wait_for_operation(connection.delete_instance(project, source_zone, server_name))
+        info("GCE instance <#{server_name}> destroyed.")
+      end
+      private :delete_server
 
       # Reports whether the instance recorded in the state file is actually
       # running, by asking GCE rather than trusting the state file.
@@ -1447,7 +1472,7 @@ module Kitchen
       # @param requested_status [String] the status to wait for
       # @param block [Proc] called once per poll to re-fetch the resource
       # @yieldreturn [#status] the resource to poll
-      # @return [void]
+      # @return [Object] the resource with the requested status
       # @raise [Timeout::Error] if the status is not reached within {#wait_time}
       def wait_for_status(requested_status, &block)
         last_status = ""
@@ -1463,7 +1488,7 @@ module Kitchen
                 info("Current status: #{current_status}")
               end
 
-              break if current_status == requested_status
+              break item if current_status == requested_status
 
               sleep refresh_rate
             end
@@ -1477,16 +1502,16 @@ module Kitchen
       # Waits for a zone operation to finish and raises if it reported errors.
       #
       # @param operation [Google::Apis::ComputeV1::Operation] the operation
-      # @return [void]
+      # @return [Google::Apis::ComputeV1::Operation] the completed operation
       # @raise [RuntimeError] if the operation completed with errors
       # @raise [Timeout::Error] if the operation did not finish in time
       def wait_for_operation(operation)
         operation_name = operation.name
 
-        wait_for_status("DONE") { zone_operation(operation_name) }
+        completed = wait_for_status("DONE") { zone_operation(operation_name) }
 
-        errors = operation_errors(operation_name)
-        return if errors.empty?
+        errors = Array(completed.error&.errors)
+        return completed if errors.empty?
 
         errors.each do |error|
           error("#{error.code}: #{error.message}")
