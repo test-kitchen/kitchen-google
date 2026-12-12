@@ -297,6 +297,7 @@ RSpec.describe Kitchen::Driver::Gce, "#publish" do
 
     it "does not reinsert after an immediate operation failure" do
       failed = ComputeApi.operation(errors: [{ code: "BAD_REQUEST", message: "bad image" }])
+      failed.client_operation_id = state.fetch(:gce_image_source).fetch(:request_id)
       allow(compute).to receive(:insert_image).and_return(failed)
       2.times { expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /BAD_REQUEST bad image/) }
       expect(compute).to have_received(:insert_image).once
@@ -428,6 +429,29 @@ RSpec.describe Kitchen::Driver::Gce, "#publish" do
         driver.destroy(state)
         expect(compute).to have_received(:insert_image).once
         expect(compute).to have_received(:delete_instance).once
+      end
+
+      it "keeps an uncorrelated DONE failure pending when publish retries before destroy" do
+        failed = ComputeApi.operation(name: "global-op", errors: [{ code: "DENIED", message: "permission missing" }])
+        allow(compute).to receive(:get_global_operation).and_return(failed)
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /DENIED permission missing/)
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+        expect(compute).not_to have_received(:delete_instance)
+        expect(state).to have_key(:gce_image_source)
+
+        done.client_operation_id = @request
+        allow(compute).to receive(:get_global_operation).and_return(done)
+        driver.destroy(state)
+        expect(compute).to have_received(:insert_image).once
+        expect(compute).to have_received(:delete_instance).once
+      end
+
+      it "rechecks a legacy boolean failure checkpoint before cleanup" do
+        journal = Kitchen::Driver::Gce::ImageJournal.new(@root, @request)
+        journal.synchronise { journal.save("failure" => "uncertain", "terminal_failure" => true) }
+        allow(compute).to receive(:get_global_operation).and_return(operation)
+        expect { driver.destroy(state) }.to raise_error(Kitchen::UserError, /unresolved/)
+        expect(compute).not_to have_received(:delete_instance)
       end
 
       it "requires a matching request ID to release the source on operation failure alone" do

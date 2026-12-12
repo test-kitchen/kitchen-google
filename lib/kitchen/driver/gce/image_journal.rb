@@ -21,6 +21,7 @@ module Kitchen
       # checkpoint per source and serialise publication with driver cleanup.
       class ImageJournal
         def initialize(root, request_id)
+          @request_id = request_id
           @dir = File.join(root, ".kitchen", "gce-images")
           @path = File.join(@dir, "#{request_id}.json")
         end
@@ -46,7 +47,8 @@ module Kitchen
         end
 
         def outstanding?
-          !@data.empty? && @data["submitted"] != false && !@data["ready"] && !@data["terminal_failure"]
+          # Older checkpoints used a boolean even for uncorrelated failures.
+          !@data.empty? && @data["submitted"] != false && !@data["ready"] && @data["terminal_failure"] != @request_id
         end
       end
     end

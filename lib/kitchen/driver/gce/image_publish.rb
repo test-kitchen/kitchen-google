@@ -98,7 +98,7 @@ module Kitchen
             if operation
               checkpoint_operation!(operation)
               return false unless operation.status == "DONE"
-              return operation.client_operation_id == @request if operation_failed?(operation)
+              return confirmed_request?(operation) if operation_failed?(operation)
             end
           end
 
@@ -212,6 +212,10 @@ module Kitchen
           @journal.save("operation" => operation.name, "image_id" => @record["image_id"] || target)
         end
 
+        def confirmed_request?(operation)
+          operation.client_operation_id == @request
+        end
+
         def operation_failed?(operation)
           operation.error || operation.http_error_status_code.to_i >= 400
         end
@@ -223,7 +227,12 @@ module Kitchen
           if operation_failed?(operation)
             details = Array(operation.error&.errors).map { |error| "#{error.code} #{error.message}" }
             details << operation.http_error_message
-            fail_publication("Global operation #{operation.name} failed: #{details.compact.join(", ")}", terminal: true)
+            message = "Global operation #{operation.name} failed: #{details.compact.join(", ")}"
+            unless confirmed_request?(operation)
+              raise UserError, "#{message}. Missing request ID. Source retained. Retry kitchen publish."
+            end
+
+            fail_publication(message, terminal: true)
           end
 
           @journal.save("completed" => true)
@@ -267,7 +276,7 @@ module Kitchen
         end
 
         def fail_publication(message, terminal: false)
-          @journal.save("failure" => message, "terminal_failure" => terminal)
+          @journal.save("failure" => message, "terminal_failure" => terminal && @request)
           raise UserError, message
         end
       end
