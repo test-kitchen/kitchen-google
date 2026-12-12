@@ -16,6 +16,7 @@ Compared to other IaaS providers, GCE offers fast instance launch times and sub-
 - [Authentication](#authentication)
 - [Quick Start](#quick-start)
 - [Configuration](#configuration)
+- [Publishing a Linux image](#publishing-a-linux-image)
 - [Examples](#examples)
 - [Troubleshooting](#troubleshooting)
 - [Using with Chef](#using-with-chef)
@@ -195,6 +196,7 @@ You must also specify **either `zone` or `region`**, and **either `image_family`
 | `image_family` | `nil` | Image family to boot from; the latest non-deprecated image in the family is used, e.g. `ubuntu-2204-lts`. Ignored if `image_name` is set. |
 | `image_name` | `nil` | Exact image name to boot from. Takes precedence over `image_family`. |
 | `image_project` | `nil` | Project that owns the image. If unset, only the current project is searched. |
+| `image_publish` | `nil` | Opt into [publishing a Linux image](#publishing-a-linux-image) before creating the source. |
 
 ### Machine
 
@@ -324,6 +326,78 @@ This is worth setting if you use `use_private_ip` from outside the network, or
 WinRM without a firewall rule for port 5985 - in both cases the transport can
 never connect, and the default is a long time to spend finding that out on a
 running instance.
+
+## Publishing a Linux image
+
+Use a Test Kitchen version with `kitchen publish` and a dedicated builder.
+Configure the destination **before create**. An older instance has no saved
+VM and disk IDs and cannot be adopted. This example uses a pinned source image.
+Replace the example project IDs and names with your own.
+
+```yaml
+driver:
+  name: gce
+  project: build-project
+  zone: us-central1-a
+  image_project: base-project
+  image_name: ubuntu-base-1
+  image_publish:
+    project: image-project
+    name: tested-1
+    prepared_linux: false
+```
+
+1. Run `kitchen verify default-ubuntu-2204` with a verifier that checks the
+   installed software. Use a single persistent boot disk in the VM's zone.
+2. Prepare the Linux guest for cloning. Remove build secrets, temporary
+   access and machine-specific state as required by your distribution. Keep
+   first-boot initialisation and the guest agent working. Flush writes and
+   shut down cleanly. Wait for GCE to report `TERMINATED`.
+3. Set `prepared_linux: true` only after completing those steps. This is your
+   confirmation for this build. The driver checks the stopped state and rejects
+   Windows indicators. It cannot inspect the disk contents or certify sanitisation.
+4. Run `kitchen publish default-ubuntu-2204`. Keep the source stopped and
+   unchanged until publication finishes. The driver logs the resource path and
+   numeric image ID. Its Ruby hook returns the following two launch settings
+   once the image is `READY`.
+
+```yaml
+image_project: image-project
+image_name: tested-1
+```
+
+Use those keys in a separate consumer's driver configuration. Omit
+`image_family` and `image_publish` there. Check that the consumer boots and
+passes verification. Run `kitchen destroy default-ubuntu-2204` in the builder
+project when finished. Reset `prepared_linux` before another build. Publishing
+retains the stopped source. Kitchen's `build` command automatically destroys
+the source on success and provides no manual preparation break, so use the
+separate commands above.
+
+The driver creates a custom image in the selected project without granting
+access. Choose a private destination and check inherited access. There is no
+image family update, storage export, forced capture or image deletion.
+The source disk and published image can incur storage charges.
+
+### Recovery
+
+Preserve the instance state and `.kitchen/gce-images/` together. On timeout or
+a lost response, repeat the same publish command from the same workspace.
+It reuses the saved request UUID, resumes a known global operation and checks
+image ownership, source disk ID and readiness. A name collision never causes
+an overwrite. A terminal operation or image failure requires inspection and
+a fresh builder for a new attempt. Do not change the destination mid-build.
+
+Resolve an uncertain publication before attempting destroy. The driver
+refuses cleanup while the request is unresolved or the VM or disk identity
+differs. A failed destroy can invalidate Kitchen's verification record.
+If the instance insert was ambiguous and no IDs were saved, inspect the
+resources manually. Avoid concurrent external changes to the VM, disk and
+image. GCE addresses them by name and the checks cannot prevent replacement
+between requests.
+
+See the [live acceptance checklist](docs/image-publish-acceptance.md) for
+permissions, failure cases and independent boot checks.
 
 ## Examples
 
